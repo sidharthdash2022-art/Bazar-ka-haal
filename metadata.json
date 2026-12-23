@@ -1,0 +1,6 @@
+{
+  "name": "Quantaxial — Bazaar ka Haal",
+  "description": "Live NSE report auto-discovery, Yahoo market overview, and 2D Current vs. Previous trading day data comparison dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
