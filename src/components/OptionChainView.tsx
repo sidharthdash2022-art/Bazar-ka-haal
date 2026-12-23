@@ -201,7 +201,11 @@ export function OptionChainView({
       <section className="bg-[#111A2B] border border-slate-400/15 rounded-lg overflow-hidden">
         <SectionMetaBar
           title={`AOC Live Option Chain — ${data?.selectedSymbol ?? selectedSymbol}`}
-          subtitle={`Official NSE F&O Bhavcopy (IDO + IDF Futures) · Lot ${data?.lotSize ?? '—'} · Expiry ${data?.selectedExpiry ?? '—'}`}
+          subtitle={
+            monitor?.feedMode === 'LIVE_NSE_DIRECT'
+              ? `Direct Live NSE Option Chain · Auto-updates OI, walls & 9 concepts every 60s · Lot ${data?.lotSize ?? '—'} · Expiry ${data?.selectedExpiry ?? '—'}`
+              : `Official NSE Option Chain / F&O Bhavcopy · Lot ${data?.lotSize ?? '—'} · Expiry ${data?.selectedExpiry ?? '—'}`
+          }
           meta={data?.meta ?? null}
           loading={loading}
           onRetry={onRefresh}
@@ -319,23 +323,31 @@ export function OptionChainView({
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
             <span
               className={`inline-flex items-center gap-1.5 font-semibold ${
-                monitor?.feedMode === 'LIVE_BRIDGE' ? 'text-[#2DD4BF]' : 'text-[#22C55E]'
+                monitor?.feedMode === 'LIVE_NSE_DIRECT'
+                  ? 'text-[#22C55E]'
+                  : monitor?.feedMode === 'LIVE_BRIDGE'
+                    ? 'text-[#2DD4BF]'
+                    : 'text-[#FBBF24]'
               }`}
             >
               <span
                 className={`h-2 w-2 rounded-full ${
                   liveEnabled
-                    ? monitor?.feedMode === 'LIVE_BRIDGE'
-                      ? 'bg-[#2DD4BF] animate-pulse'
-                      : 'bg-[#22C55E] animate-pulse'
+                    ? monitor?.feedMode === 'LIVE_NSE_DIRECT'
+                      ? 'bg-[#22C55E] animate-pulse'
+                      : monitor?.feedMode === 'LIVE_BRIDGE'
+                        ? 'bg-[#2DD4BF] animate-pulse'
+                        : 'bg-[#FBBF24] animate-pulse'
                     : 'bg-[#7688A3]'
                 }`}
               />
-              {monitor?.feedMode === 'LIVE_BRIDGE'
-                ? 'LIVE BRIDGE (1m OI)'
-                : monitor?.liveSpotApplied
-                  ? 'LIVE SPOT + BHAVCOPY'
-                  : 'NSE BHAVCOPY EOD'}
+              {monitor?.feedMode === 'LIVE_NSE_DIRECT'
+                ? 'LIVE NSE DIRECT (1m AUTO)'
+                : monitor?.feedMode === 'LIVE_BRIDGE'
+                  ? 'LIVE BRIDGE (1m OI)'
+                  : monitor?.liveSpotApplied
+                    ? 'LIVE SPOT + BHAVCOPY'
+                    : 'NSE BHAVCOPY EOD'}
             </span>
             <span className="text-[#F87171]">
               R {verdict?.resistanceLevel ?? '—'}
@@ -348,7 +360,16 @@ export function OptionChainView({
             </span>
           </div>
           <span className="text-[#7688A3] text-[11px]">
-            Tick #{monitor?.tickCount ?? 1} · {monitor?.lastTickAt ? monitor.lastTickAt.slice(11, 19) : '—'} UTC
+            Tick #{monitor?.tickCount ?? 1} ·{' '}
+            {monitor?.lastTickAt
+              ? `${new Date(monitor.lastTickAt).toLocaleTimeString('en-IN', {
+                  timeZone: 'Asia/Kolkata',
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  second: '2-digit',
+                  hour12: false,
+                })} IST`
+              : '—'}
           </span>
         </div>
       </section>
@@ -682,7 +703,7 @@ export function OptionChainView({
               ) : (
                 <tr>
                   <td colSpan={13} className="px-5 py-10 text-center font-sans text-sm text-[#7688A3]">
-                    No option chain strikes available. Click Retry to load NSE F&amp;O Bhavcopy.
+                    No option chain strikes loaded yet. Live 1-minute NSE updates run directly on Termux / local PC — click Retry to try again.
                   </td>
                 </tr>
               )}
@@ -802,13 +823,16 @@ export function OptionChainView({
         aria-label="Switch Index Option Chain"
         className="fixed bottom-3 left-3 right-3 lg:left-[268px] lg:right-6 z-30 flex items-center gap-2 overflow-x-auto bg-[#0D1526]/95 backdrop-blur border border-slate-400/25 rounded-lg p-2 shadow-2xl"
       >
-        {(data?.availableSymbols ?? [
-          { symbol: 'NIFTY' as IndexOptionSymbol, contractCount: 0, spot: null },
-          { symbol: 'BANKNIFTY' as IndexOptionSymbol, contractCount: 0, spot: null },
-          { symbol: 'FINNIFTY' as IndexOptionSymbol, contractCount: 0, spot: null },
-          { symbol: 'MIDCPNIFTY' as IndexOptionSymbol, contractCount: 0, spot: null },
-          { symbol: 'NIFTYNXT50' as IndexOptionSymbol, contractCount: 0, spot: null },
-        ]).map((item) => {
+        {(data?.availableSymbols && data.availableSymbols.length > 0
+          ? data.availableSymbols
+          : [
+              { symbol: 'NIFTY' as IndexOptionSymbol, contractCount: 0, spot: null },
+              { symbol: 'BANKNIFTY' as IndexOptionSymbol, contractCount: 0, spot: null },
+              { symbol: 'FINNIFTY' as IndexOptionSymbol, contractCount: 0, spot: null },
+              { symbol: 'MIDCPNIFTY' as IndexOptionSymbol, contractCount: 0, spot: null },
+              { symbol: 'NIFTYNXT50' as IndexOptionSymbol, contractCount: 0, spot: null },
+            ]
+        ).map((item) => {
           const isActive = item.symbol === (data?.selectedSymbol ?? selectedSymbol);
           return (
             <button

@@ -416,7 +416,7 @@ export interface FuturesSnapshot {
 }
 
 export interface LiveMonitorState {
-  feedMode: 'LIVE_BRIDGE' | 'LIVE_SPOT_WITH_BHAVCOPY' | 'EOD_BHAVCOPY';
+  feedMode: 'LIVE_NSE_DIRECT' | 'LIVE_BRIDGE' | 'LIVE_SPOT_WITH_BHAVCOPY' | 'EOD_BHAVCOPY';
   pollIntervalSec: number;
   lastTickAt: string;
   tickCount: number;

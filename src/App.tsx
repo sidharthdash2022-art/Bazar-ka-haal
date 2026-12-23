@@ -312,11 +312,16 @@ export default function App() {
   // Live 1-minute auto-update loop for AOC Option Chain & Premium Analysis
   useEffect(() => {
     if (!liveEnabled) return;
+    const isLiveTab = activeTab === 'option_chain' || activeTab === 'premium_analysis';
     const timer = window.setInterval(() => {
       setCountdownSec((prev) => {
         if (prev <= 1) {
-          void fetchOptionChain(selectedOptionSymbol, selectedOptionExpiry, false, false);
-          void fetchPremiumMatrix(false);
+          if (isLiveTab) {
+            void fetchOptionChain(selectedOptionSymbol, selectedOptionExpiry, false, true);
+            if (activeTab === 'premium_analysis') {
+              void fetchPremiumMatrix(true);
+            }
+          }
           return 60;
         }
         return prev - 1;
@@ -325,6 +330,7 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [
     liveEnabled,
+    activeTab,
     selectedOptionSymbol,
     selectedOptionExpiry,
     fetchOptionChain,

@@ -37,6 +37,7 @@ import {
   getPremiumMatrixResponse,
   ingestFoBhavcopyZipFromBridge,
 } from './backend/optionChainService.ts';
+import { startLiveOptionChainScheduler } from './backend/nseLiveOptionChainFetcher.ts';
 import {
   getBridgeStatus,
   parseNseOptionChainJson,
@@ -733,6 +734,8 @@ async function startServer() {
 
   // Start automatic scheduled refresh every 30 minutes
   startParticipantScheduler(30);
+  // Start direct live NSE Option Chain auto-updater every 60 seconds (graceful backoff on cloud 403)
+  startLiveOptionChainScheduler(60);
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Quantaxial server listening on http://localhost:${PORT}`);

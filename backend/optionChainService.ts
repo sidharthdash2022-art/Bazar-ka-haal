@@ -18,7 +18,15 @@ import {
   type RawFoOptionRow,
 } from './optionChainLogic.ts';
 import { readDiskCache, writeDiskCache } from './diskCache.ts';
-import { loadBridgeOptionChain } from './bridgeService.ts';
+import {
+  loadBridgeOptionChain,
+  type StoredBridgeOptionChain,
+} from './bridgeService.ts';
+import {
+  fetchLiveNseOptionChain,
+  loadCachedLiveNseOptionChain,
+  markActiveOptionSymbol,
+} from './nseLiveOptionChainFetcher.ts';
 
 interface CachedFoData {
   tradeDate: string | null;
@@ -39,13 +47,78 @@ interface LiveSpotQuote {
   fetchedAt: number;
 }
 
-interface ShiftMemory {
+export interface ShiftMemory {
   supportLevel: number | null;
   resistanceLevel: number | null;
+  spot: number | null;
   tickCount: number;
   lastTickAt: string;
   supportShiftedFrom: number | null;
   resistanceShiftedFrom: number | null;
+}
+
+export function buildIstTimeLabel(isoTimestamp: string): string {
+  const d = new Date(isoTimestamp);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleTimeString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
+
+export function computeShiftState(
+  prevMem: ShiftMemory | undefined,
+  supportLevel: number | null,
+  resistanceLevel: number | null,
+  spot: number | null,
+  tickTimestamp: string,
+): {
+  updated: ShiftMemory;
+  sShifted: boolean;
+  rShifted: boolean;
+  spotChange: number | null;
+  spotChangePct: number | null;
+} {
+  const isNewTick = !prevMem || prevMem.lastTickAt !== tickTimestamp;
+  const sShifted =
+    prevMem?.supportLevel != null &&
+    supportLevel != null &&
+    prevMem.supportLevel !== supportLevel;
+  const rShifted =
+    prevMem?.resistanceLevel != null &&
+    resistanceLevel != null &&
+    prevMem.resistanceLevel !== resistanceLevel;
+
+  const baseSpot =
+    isNewTick && prevMem?.spot != null && prevMem.spot > 0
+      ? prevMem.spot
+      : prevMem?.spot ?? null;
+  const spotChange =
+    baseSpot != null && spot != null && baseSpot > 0
+      ? Number((spot - baseSpot).toFixed(2))
+      : null;
+  const spotChangePct =
+    spotChange != null && baseSpot != null && baseSpot > 0
+      ? Number(((spotChange / baseSpot) * 100).toFixed(2))
+      : null;
+
+  const updated: ShiftMemory = {
+    supportLevel,
+    resistanceLevel,
+    spot: isNewTick ? spot : prevMem.spot,
+    tickCount: isNewTick ? (prevMem?.tickCount ?? 0) + 1 : prevMem.tickCount,
+    lastTickAt: tickTimestamp,
+    supportShiftedFrom: sShifted
+      ? prevMem!.supportLevel
+      : prevMem?.supportShiftedFrom ?? null,
+    resistanceShiftedFrom: rShifted
+      ? prevMem!.resistanceLevel
+      : prevMem?.resistanceShiftedFrom ?? null,
+  };
+
+  return { updated, sShifted, rShifted, spotChange, spotChangePct };
 }
 
 const YAHOO_SPOT_MAP: Partial<Record<IndexOptionSymbol, string>> = {
@@ -400,117 +473,150 @@ function buildEmptyMonitor(): LiveMonitorState {
   };
 }
 
+function buildLiveSnapshotResponse(
+  selectedSymbol: IndexOptionSymbol,
+  snapshot: StoredBridgeOptionChain,
+  feedMode: 'LIVE_NSE_DIRECT' | 'LIVE_BRIDGE',
+  rawExpiry: string | undefined,
+  isStaleDiskCache = false,
+): OptionChainResponse {
+  const expMap = new Map<string, RawFoOptionRow[]>();
+  for (const r of snapshot.rows) {
+    const list = expMap.get(r.expiry) ?? [];
+    list.push(r);
+    expMap.set(r.expiry, list);
+  }
+  const availableExpiries = Array.from(expMap.keys()).sort();
+  const selectedExpiry =
+    rawExpiry && expMap.has(rawExpiry)
+      ? rawExpiry
+      : pickDefaultExpiry(availableExpiries, expMap, snapshot.tradeDate);
+  const selectedRows = selectedExpiry ? expMap.get(selectedExpiry) ?? [] : [];
+
+  const shiftKey = `${selectedSymbol}_${selectedExpiry ?? ''}`;
+  const prevMem = shiftMemory.get(shiftKey);
+  const aoc = buildAocOptionChain(selectedRows, snapshot.tradeDate, selectedExpiry ?? '', {
+    symbol: selectedSymbol,
+    liveSpotOverride: snapshot.spot,
+    futuresRow: snapshot.futures,
+    prevSupportLevel: prevMem?.supportLevel ?? null,
+    prevResistanceLevel: prevMem?.resistanceLevel ?? null,
+  });
+
+  const shift = computeShiftState(
+    prevMem,
+    aoc.verdict.supportLevel,
+    aoc.verdict.resistanceLevel,
+    aoc.spot,
+    snapshot.receivedAt,
+  );
+  shiftMemory.set(shiftKey, shift.updated);
+
+  const istTime = buildIstTimeLabel(snapshot.receivedAt);
+  const modeLabel =
+    feedMode === 'LIVE_NSE_DIRECT'
+      ? isStaleDiskCache
+        ? 'CACHED LIVE NSE'
+        : 'LIVE NSE'
+      : 'LIVE BRIDGE';
+
+  const shiftBanner = shift.sShifted
+    ? `SFB ${prevMem!.supportLevel} → ${aoc.verdict.supportLevel} @${istTime} IST`
+    : shift.rShifted
+      ? `RFT ${prevMem!.resistanceLevel} → ${aoc.verdict.resistanceLevel} @${istTime} IST`
+      : `${modeLabel} · S ${aoc.verdict.supportLevel ?? '—'} (${aoc.verdict.supportState}) · R ${aoc.verdict.resistanceLevel ?? '—'} (${aoc.verdict.resistanceState}) @${istTime} IST`;
+
+  const availableSymbols = INDEX_OPTION_ORDER.map((sym) => {
+    const s =
+      feedMode === 'LIVE_NSE_DIRECT'
+        ? loadCachedLiveNseOptionChain(sym) ?? loadBridgeOptionChain(sym)
+        : loadBridgeOptionChain(sym) ?? loadCachedLiveNseOptionChain(sym);
+    return s ? { symbol: sym, contractCount: s.rows.length, spot: s.spot } : null;
+  }).filter(
+    (x): x is { symbol: IndexOptionSymbol; contractCount: number; spot: number | null } =>
+      x !== null,
+  );
+
+  // Always expose all core indices in the dock so users can switch cleanly
+  for (const core of EXCEL_CORE_INDICES) {
+    if (!availableSymbols.some((s) => s.symbol === core.symbol)) {
+      availableSymbols.push({ symbol: core.symbol, contractCount: 0, spot: null });
+    }
+  }
+
+  const provider =
+    feedMode === 'LIVE_NSE_DIRECT'
+      ? isStaleDiskCache
+        ? 'NSE Official Option Chain (Last Saved Live Snapshot)'
+        : 'NSE Official Option Chain (Direct 1m Live)'
+      : 'Live Bridge (Local PC / Termux → NSE)';
+
+  return {
+    meta: {
+      sectionId: 'participant_oi',
+      title: 'Index Option Chain (AOC)',
+      provider,
+      endpoint: 'https://www.nseindia.com/option-chain',
+      reportDate: snapshot.tradeDate,
+      fetchedAt: snapshot.receivedAt,
+      httpStatus: 200,
+      status: isStaleDiskCache ? 'STALE' : 'CONNECTED',
+      note: `${selectedSymbol} · ${modeLabel} · Expiry ${selectedExpiry ?? '—'} · ${aoc.strikes.length} strikes · 9 AOC concepts active`,
+      lastError: null,
+      autoFetchSupported: true,
+      recordCount: selectedRows.length,
+    },
+    availableSymbols:
+      availableSymbols.length > 0
+        ? availableSymbols
+        : [{ symbol: selectedSymbol, contractCount: snapshot.rows.length, spot: snapshot.spot }],
+    selectedSymbol,
+    availableExpiries,
+    selectedExpiry,
+    tradeDate: snapshot.tradeDate,
+    ...aoc,
+    liveMonitor: {
+      feedMode,
+      pollIntervalSec: 60,
+      lastTickAt: snapshot.receivedAt,
+      tickCount: shift.updated.tickCount,
+      liveSpotApplied: true,
+      spotChange: shift.spotChange,
+      spotChangePct: shift.spotChangePct,
+      shiftBanner,
+      supportShiftedFrom: shift.updated.supportShiftedFrom,
+      resistanceShiftedFrom: shift.updated.resistanceShiftedFrom,
+    },
+  };
+}
+
 export async function getOptionChainResponse(
   rawSymbol?: string,
   rawExpiry?: string,
   forceRefresh = false,
 ): Promise<OptionChainResponse> {
   const selectedSymbol = normalizeOptionSymbol(rawSymbol);
-  const bridgeData = loadBridgeOptionChain(selectedSymbol);
+  markActiveOptionSymbol(selectedSymbol);
 
-  // Use Live Bridge option-chain snapshot immediately when pushed from local PC / Termux
-  if (bridgeData && bridgeData.rows.length > 0) {
-    const expMap = new Map<string, RawFoOptionRow[]>();
-    for (const r of bridgeData.rows) {
-      const list = expMap.get(r.expiry) ?? [];
-      list.push(r);
-      expMap.set(r.expiry, list);
-    }
-    const availableExpiries = Array.from(expMap.keys()).sort();
-    const selectedExpiry =
-      rawExpiry && expMap.has(rawExpiry)
-        ? rawExpiry
-        : pickDefaultExpiry(availableExpiries, expMap, bridgeData.tradeDate);
-    const selectedRows = selectedExpiry ? expMap.get(selectedExpiry) ?? [] : [];
-
-    const shiftKey = `${selectedSymbol}_${selectedExpiry ?? ''}`;
-    const prevMem = shiftMemory.get(shiftKey);
-    const aoc = buildAocOptionChain(selectedRows, bridgeData.tradeDate, selectedExpiry ?? '', {
-      symbol: selectedSymbol,
-      liveSpotOverride: bridgeData.spot,
-      futuresRow: bridgeData.futures,
-      prevSupportLevel: prevMem?.supportLevel ?? null,
-      prevResistanceLevel: prevMem?.resistanceLevel ?? null,
-    });
-
-    const sShifted =
-      prevMem?.supportLevel != null &&
-      aoc.verdict.supportLevel != null &&
-      prevMem.supportLevel !== aoc.verdict.supportLevel;
-    const rShifted =
-      prevMem?.resistanceLevel != null &&
-      aoc.verdict.resistanceLevel != null &&
-      prevMem.resistanceLevel !== aoc.verdict.resistanceLevel;
-
-    const updatedMem: ShiftMemory = {
-      supportLevel: aoc.verdict.supportLevel,
-      resistanceLevel: aoc.verdict.resistanceLevel,
-      tickCount: (prevMem?.tickCount ?? 0) + 1,
-      lastTickAt: bridgeData.receivedAt,
-      supportShiftedFrom: sShifted ? prevMem!.supportLevel : prevMem?.supportShiftedFrom ?? null,
-      resistanceShiftedFrom: rShifted
-        ? prevMem!.resistanceLevel
-        : prevMem?.resistanceShiftedFrom ?? null,
-    };
-    shiftMemory.set(shiftKey, updatedMem);
-
-    const istTime = new Date(bridgeData.receivedAt).toLocaleTimeString('en-IN', {
-      timeZone: 'Asia/Kolkata',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    });
-    const shiftBanner = sShifted
-      ? `SFB ${prevMem!.supportLevel} → ${aoc.verdict.supportLevel} @${istTime} IST`
-      : rShifted
-        ? `RFT ${prevMem!.resistanceLevel} → ${aoc.verdict.resistanceLevel} @${istTime} IST`
-        : `LIVE BRIDGE · S ${aoc.verdict.supportLevel ?? '—'} · R ${aoc.verdict.resistanceLevel ?? '—'} @${istTime}`;
-
-    const availableSymbols = INDEX_OPTION_ORDER.map((sym) => {
-      const b = loadBridgeOptionChain(sym);
-      return b
-        ? { symbol: sym, contractCount: b.rows.length, spot: b.spot }
-        : null;
-    }).filter((x): x is { symbol: IndexOptionSymbol; contractCount: number; spot: number | null } => x !== null);
-
-    return {
-      meta: {
-        sectionId: 'participant_oi',
-        title: 'Index Option Chain (AOC)',
-        provider: 'Live Bridge (Local PC / Termux → NSE)',
-        endpoint: 'https://www.nseindia.com/option-chain',
-        reportDate: bridgeData.tradeDate,
-        fetchedAt: bridgeData.receivedAt,
-        httpStatus: 200,
-        status: 'CONNECTED',
-        note: `${selectedSymbol} · LIVE bridge push · Expiry ${selectedExpiry ?? '—'} · ${aoc.strikes.length} strikes`,
-        lastError: null,
-        autoFetchSupported: true,
-        recordCount: selectedRows.length,
-      },
-      availableSymbols:
-        availableSymbols.length > 0
-          ? availableSymbols
-          : [{ symbol: selectedSymbol, contractCount: bridgeData.rows.length, spot: bridgeData.spot }],
-      selectedSymbol,
-      availableExpiries,
-      selectedExpiry,
-      tradeDate: bridgeData.tradeDate,
-      ...aoc,
-      liveMonitor: {
-        feedMode: 'LIVE_BRIDGE',
-        pollIntervalSec: 60,
-        lastTickAt: bridgeData.receivedAt,
-        tickCount: updatedMem.tickCount,
-        liveSpotApplied: true,
-        spotChange: null,
-        spotChangePct: null,
-        shiftBanner,
-        supportShiftedFrom: updatedMem.supportShiftedFrom,
-        resistanceShiftedFrom: updatedMem.resistanceShiftedFrom,
-      },
-    };
+  // 1. Direct Live NSE Option Chain (auto-updates every 60s inside Termux / local PC)
+  const directLive = await fetchLiveNseOptionChain(selectedSymbol, forceRefresh);
+  if (directLive && directLive.rows.length > 0) {
+    return buildLiveSnapshotResponse(selectedSymbol, directLive, 'LIVE_NSE_DIRECT', rawExpiry, false);
   }
+
+  // 2. Live Bridge push (cloud deployment fed by local Python bridge)
+  const bridgeData = loadBridgeOptionChain(selectedSymbol);
+  if (bridgeData && bridgeData.rows.length > 0) {
+    return buildLiveSnapshotResponse(selectedSymbol, bridgeData, 'LIVE_BRIDGE', rawExpiry, false);
+  }
+
+  // 3. Last saved direct live snapshot from disk (survives restarts / after-hours)
+  const cachedDirect = loadCachedLiveNseOptionChain(selectedSymbol);
+  if (cachedDirect && cachedDirect.rows.length > 0) {
+    return buildLiveSnapshotResponse(selectedSymbol, cachedDirect, 'LIVE_NSE_DIRECT', rawExpiry, true);
+  }
+
+  // 4. Fallback: NSE F&O Bhavcopy ZIP + Yahoo Spot
 
   const [fo, liveSpot] = await Promise.all([
     loadFoBhavcopyCache(forceRefresh),
@@ -683,37 +789,20 @@ export async function getOptionChainResponse(
   });
 
   const nowIso = new Date().toISOString();
-  const sShifted =
-    prevMem?.supportLevel != null &&
-    aoc.verdict.supportLevel != null &&
-    prevMem.supportLevel !== aoc.verdict.supportLevel;
-  const rShifted =
-    prevMem?.resistanceLevel != null &&
-    aoc.verdict.resistanceLevel != null &&
-    prevMem.resistanceLevel !== aoc.verdict.resistanceLevel;
+  const shift = computeShiftState(
+    prevMem,
+    aoc.verdict.supportLevel,
+    aoc.verdict.resistanceLevel,
+    liveSpot?.price ?? aoc.spot,
+    nowIso,
+  );
+  shiftMemory.set(shiftKey, shift.updated);
 
-  const updatedMem: ShiftMemory = {
-    supportLevel: aoc.verdict.supportLevel,
-    resistanceLevel: aoc.verdict.resistanceLevel,
-    tickCount: (prevMem?.tickCount ?? 0) + 1,
-    lastTickAt: nowIso,
-    supportShiftedFrom: sShifted ? prevMem!.supportLevel : prevMem?.supportShiftedFrom ?? null,
-    resistanceShiftedFrom: rShifted
-      ? prevMem!.resistanceLevel
-      : prevMem?.resistanceShiftedFrom ?? null,
-  };
-  shiftMemory.set(shiftKey, updatedMem);
+  const istTime = buildIstTimeLabel(nowIso);
 
-  const istTime = new Date().toLocaleTimeString('en-IN', {
-    timeZone: 'Asia/Kolkata',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  });
-
-  const shiftBanner = sShifted
+  const shiftBanner = shift.sShifted
     ? `SFB ${prevMem!.supportLevel} → ${aoc.verdict.supportLevel} @${istTime} IST`
-    : rShifted
+    : shift.rShifted
       ? `RFT ${prevMem!.resistanceLevel} → ${aoc.verdict.resistanceLevel} @${istTime} IST`
       : aoc.verdict.supportState !== 'STRONG'
         ? `S ${aoc.verdict.supportLevel ?? '—'} ${aoc.verdict.supportState} · R ${aoc.verdict.resistanceLevel ?? '—'} ${aoc.verdict.resistanceState} @${istTime}`
@@ -723,13 +812,13 @@ export async function getOptionChainResponse(
     feedMode: liveSpot ? 'LIVE_SPOT_WITH_BHAVCOPY' : 'EOD_BHAVCOPY',
     pollIntervalSec: 60,
     lastTickAt: nowIso,
-    tickCount: updatedMem.tickCount,
+    tickCount: shift.updated.tickCount,
     liveSpotApplied: Boolean(liveSpot),
-    spotChange: liveSpot?.change ?? null,
-    spotChangePct: liveSpot?.changePct ?? null,
+    spotChange: liveSpot?.change ?? shift.spotChange,
+    spotChangePct: liveSpot?.changePct ?? shift.spotChangePct,
     shiftBanner,
-    supportShiftedFrom: updatedMem.supportShiftedFrom,
-    resistanceShiftedFrom: updatedMem.resistanceShiftedFrom,
+    supportShiftedFrom: shift.updated.supportShiftedFrom,
+    resistanceShiftedFrom: shift.updated.resistanceShiftedFrom,
   };
 
   return {
@@ -753,21 +842,34 @@ export async function getOptionChainResponse(
  * NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY simultaneously.
  */
 export async function getPremiumMatrixResponse(forceRefresh = false): Promise<PremiumMatrixResponse> {
-  const fo = await loadFoBhavcopyCache(forceRefresh);
   const nowIso = new Date().toISOString();
 
-  const bridgeMap = new Map<string, ReturnType<typeof loadBridgeOptionChain>>();
+  const liveMap = new Map<string, { data: StoredBridgeOptionChain; mode: 'LIVE_NSE_DIRECT' | 'LIVE_BRIDGE' }>();
+  let directCount = 0;
+
   for (const item of EXCEL_CORE_INDICES) {
-    const b = loadBridgeOptionChain(item.symbol);
-    if (b && b.rows.length > 0) {
-      bridgeMap.set(item.symbol, b);
+    const direct = forceRefresh
+      ? await fetchLiveNseOptionChain(item.symbol, true)
+      : loadCachedLiveNseOptionChain(item.symbol);
+    if (direct && direct.rows.length > 0) {
+      liveMap.set(item.symbol, { data: direct, mode: 'LIVE_NSE_DIRECT' });
+      directCount += 1;
+      continue;
+    }
+    const bridge = loadBridgeOptionChain(item.symbol);
+    if (bridge && bridge.rows.length > 0) {
+      liveMap.set(item.symbol, { data: bridge, mode: 'LIVE_BRIDGE' });
     }
   }
 
-  const hasBridge = bridgeMap.size > 0;
+  const hasLive = liveMap.size > 0;
+  const fo =
+    liveMap.size < EXCEL_CORE_INDICES.length || !hasLive
+      ? await loadFoBhavcopyCache(forceRefresh)
+      : null;
   const hasFo = Boolean(fo && fo.bySymbol.size > 0);
 
-  if (!hasBridge && !hasFo) {
+  if (!hasLive && !hasFo) {
     return {
       meta: {
         sectionId: 'participant_oi',
@@ -778,7 +880,7 @@ export async function getPremiumMatrixResponse(forceRefresh = false): Promise<Pr
         fetchedAt: null,
         httpStatus: 0,
         status: 'UNAVAILABLE',
-        note: 'Official NSE F&O Bhavcopy unavailable. Run the Live Bridge script to stream live NSE data.',
+        note: 'Official NSE Option Chain / F&O Bhavcopy unavailable. Run locally on Termux or use Live Bridge.',
         lastError: 'Unavailable',
         autoFetchSupported: true,
         recordCount: 0,
@@ -795,13 +897,14 @@ export async function getPremiumMatrixResponse(forceRefresh = false): Promise<Pr
   let latestReceivedAt: string = fo?.fetchedAt ?? nowIso;
 
   const eligible = EXCEL_CORE_INDICES.filter(
-    (x) => bridgeMap.has(x.symbol) || fo?.bySymbol.has(x.symbol),
+    (x) => liveMap.has(x.symbol) || fo?.bySymbol.has(x.symbol),
   );
 
   const indices = await Promise.all(
     eligible.map(async (item) => {
-      const b = bridgeMap.get(item.symbol);
-      if (b && b.rows.length > 0) {
+      const liveEntry = liveMap.get(item.symbol);
+      if (liveEntry && liveEntry.data.rows.length > 0) {
+        const b = liveEntry.data;
         const expMap = new Map<string, RawFoOptionRow[]>();
         for (const r of b.rows) {
           const list = expMap.get(r.expiry) ?? [];
@@ -841,18 +944,24 @@ export async function getPremiumMatrixResponse(forceRefresh = false): Promise<Pr
     }),
   );
 
-  const feedMode: LiveMonitorState['feedMode'] = hasBridge
-    ? 'LIVE_BRIDGE'
-    : spotCache.size > 0
-      ? 'LIVE_SPOT_WITH_BHAVCOPY'
-      : 'EOD_BHAVCOPY';
+  const feedMode: LiveMonitorState['feedMode'] =
+    directCount > 0
+      ? 'LIVE_NSE_DIRECT'
+      : hasLive
+        ? 'LIVE_BRIDGE'
+        : spotCache.size > 0
+          ? 'LIVE_SPOT_WITH_BHAVCOPY'
+          : 'EOD_BHAVCOPY';
 
   return {
     meta: {
       ...(fo?.meta ?? {
         sectionId: 'participant_oi',
         title: 'Premium Analysis Screener (Excel Model)',
-        provider: 'Live Bridge (Local PC / Termux → NSE)',
+        provider:
+          directCount > 0
+            ? 'NSE Official Option Chain (Direct 1m Live)'
+            : 'Live Bridge (Local PC / Termux → NSE)',
         endpoint: 'https://www.nseindia.com/option-chain',
         reportDate: latestTradeDate,
         fetchedAt: latestReceivedAt,
@@ -864,19 +973,24 @@ export async function getPremiumMatrixResponse(forceRefresh = false): Promise<Pr
         recordCount: indices.length,
       }),
       title: 'Premium Analysis Screener (Excel Model)',
-      provider: hasBridge
-        ? bridgeMap.size === eligible.length
-          ? 'Live Bridge (Local PC / Termux → NSE)'
-          : 'Live Bridge + NSE F&O Bhavcopy'
-        : fo!.meta.provider,
+      provider:
+        directCount > 0
+          ? directCount === eligible.length
+            ? 'NSE Official Option Chain (Direct 1m Live)'
+            : 'Direct Live NSE + F&O Bhavcopy'
+          : hasLive
+            ? liveMap.size === eligible.length
+              ? 'Live Bridge (Local PC / Termux → NSE)'
+              : 'Live Bridge + NSE F&O Bhavcopy'
+            : fo!.meta.provider,
       reportDate: latestTradeDate,
-      fetchedAt: hasBridge ? latestReceivedAt : fo!.meta.fetchedAt,
-      status: hasBridge ? 'CONNECTED' : fo!.meta.status,
-      httpStatus: hasBridge ? 200 : fo!.meta.httpStatus,
-      lastError: hasBridge ? null : fo!.meta.lastError,
+      fetchedAt: hasLive ? latestReceivedAt : fo!.meta.fetchedAt,
+      status: hasLive ? 'CONNECTED' : fo!.meta.status,
+      httpStatus: hasLive ? 200 : fo!.meta.httpStatus,
+      lastError: hasLive ? null : fo!.meta.lastError,
       recordCount: indices.length,
-      note: hasBridge
-        ? `${indices.length} indices · ${bridgeMap.size} live via Bridge (${latestTradeDate ?? '—'})`
+      note: hasLive
+        ? `${indices.length} indices · ${directCount > 0 ? `${directCount} live direct NSE` : `${liveMap.size} live via Bridge`} (${latestTradeDate ?? '—'})`
         : `${indices.length} core indices computed from NSE F&O Bhavcopy (${fo!.tradeDate})`,
     },
     tradeDate: latestTradeDate,
@@ -886,14 +1000,17 @@ export async function getPremiumMatrixResponse(forceRefresh = false): Promise<Pr
     liveMonitor: {
       feedMode,
       pollIntervalSec: 60,
-      lastTickAt: hasBridge ? latestReceivedAt : nowIso,
+      lastTickAt: hasLive ? latestReceivedAt : nowIso,
       tickCount: 1,
-      liveSpotApplied: hasBridge || spotCache.size > 0,
+      liveSpotApplied: hasLive || spotCache.size > 0,
       spotChange: spotCache.get('NIFTY')?.change ?? null,
       spotChangePct: spotCache.get('NIFTY')?.changePct ?? null,
-      shiftBanner: hasBridge
-        ? `LIVE BRIDGE · ${bridgeMap.size}/${eligible.length} indices streaming`
-        : `4-index Premium Screener refreshed`,
+      shiftBanner:
+        directCount > 0
+          ? `LIVE NSE · ${directCount}/${eligible.length} indices auto-updating every 1m`
+          : hasLive
+            ? `LIVE BRIDGE · ${liveMap.size}/${eligible.length} indices streaming`
+            : `4-index Premium Screener refreshed`,
       supportShiftedFrom: null,
       resistanceShiftedFrom: null,
     },
