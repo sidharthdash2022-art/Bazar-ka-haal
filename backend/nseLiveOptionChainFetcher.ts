@@ -346,13 +346,31 @@ async function fetchV3OptionChain(
   let spot: number | null = null;
   let tradeDate = new Date().toISOString().slice(0, 10);
   const expirySet = new Set<string>();
+  let lastDiag = '';
 
   for (const exp of targetExpiries) {
     const v3Url = `${NSE_OC_V3_BASE}${encodeURIComponent(symbol)}&expiry=${encodeURIComponent(exp)}`;
     const v3Res = await fetcher(v3Url);
-    if (!v3Res.ok || !v3Res.json) continue;
-    const parsed = parseNseOptionChainJson(symbol, v3Res.json);
-    if (!parsed) continue;
+    if (!v3Res.ok || !v3Res.json) {
+      lastDiag = `v3 ${exp} -> ${v3Res.note ?? `HTTP ${v3Res.status}`}`;
+      continue;
+    }
+    const parsed = parseNseOptionChainJson(symbol, v3Res.json, exp);
+    if (!parsed) {
+      const root = v3Res.json as Record<string, unknown>;
+      const recs = root.records && typeof root.records === 'object' ? (root.records as Record<string, unknown>) : null;
+      const filt = root.filtered && typeof root.filtered === 'object' ? (root.filtered as Record<string, unknown>) : null;
+      const rLen = Array.isArray(recs?.data) ? recs.data.length : -1;
+      const fLen = Array.isArray(filt?.data) ? filt.data.length : -1;
+      const sample =
+        Array.isArray(recs?.data) && recs.data[0] && typeof recs.data[0] === 'object'
+          ? Object.keys(recs.data[0] as Record<string, unknown>).join(',')
+          : Array.isArray(filt?.data) && filt.data[0] && typeof filt.data[0] === 'object'
+            ? Object.keys(filt.data[0] as Record<string, unknown>).join(',')
+            : Object.keys(root).join(',');
+      lastDiag = `v3 ${exp} keys=[${sample}] rLen=${rLen} fLen=${fLen}`;
+      continue;
+    }
     mergedRows = mergedRows.concat(parsed.rows);
     spot = spot ?? parsed.spot;
     tradeDate = parsed.tradeDate || tradeDate;
@@ -360,7 +378,7 @@ async function fetchV3OptionChain(
   }
 
   if (mergedRows.length === 0) {
-    return { data: null, status: 200, note: 'Empty v3 rows' };
+    return { data: null, status: 200, note: lastDiag || 'Empty v3 rows' };
   }
 
   return {

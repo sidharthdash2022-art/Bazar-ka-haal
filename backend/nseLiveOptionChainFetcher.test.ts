@@ -5,6 +5,7 @@ import {
   mergeCookieJars,
   parseSetCookieHeaders,
 } from './nseLiveOptionChainFetcher';
+import { parseNseOptionChainJson } from './bridgeService';
 import { buildIstTimeLabel, computeShiftState } from './optionChainService';
 
 test('parseSetCookieHeaders extracts name=value pairs and strips attributes', () => {
@@ -62,4 +63,74 @@ test('computeShiftState detects SFB/RFT shifts and avoids double-counting identi
   assert.equal(second.updated.supportShiftedFrom, 24400);
   assert.equal(second.spotChange, 25);
   assert.equal(second.spotChangePct, 0.1);
+});
+
+test('parseNseOptionChainJson parses option-chain-v3 rows with missing expiryDate and filtered.data', () => {
+  const v3Payload = {
+    records: {
+      timestamp: '24-Dec-2026 11:41:00',
+      underlyingValue: 25350,
+      data: [],
+    },
+    filtered: {
+      data: [
+        {
+          strikePrice: 25350,
+          CE: {
+            lastPrice: 120,
+            change: 5,
+            openInterest: 1000,
+            changeinOpenInterest: 100,
+            totalTradedVolume: 5000,
+            underlyingValue: 25350,
+          },
+          PE: {
+            lastPrice: 110,
+            change: -4,
+            openInterest: 1200,
+            changeinOpenInterest: 200,
+            totalTradedVolume: 6000,
+            underlyingValue: 25350,
+          },
+        },
+      ],
+    },
+  };
+
+  const parsed = parseNseOptionChainJson('NIFTY', v3Payload, '29-Dec-2026');
+  assert.ok(parsed);
+  assert.equal(parsed.symbol, 'NIFTY');
+  assert.equal(parsed.tradeDate, '2026-12-24');
+  assert.equal(parsed.spot, 25350);
+  assert.equal(parsed.rows.length, 2);
+  assert.equal(parsed.rows[0].expiry, '2026-12-29');
+  assert.equal(parsed.rows[0].oi, 65000); // 1000 * lotSize 65
+  assert.equal(parsed.rows[1].oi, 78000); // 1200 * lotSize 65
+});
+
+test('parseNseOptionChainJson uses expiryDates (plural) and leg-level strikePrice/expiryDate', () => {
+  const altPayload = {
+    records: {
+      underlyingValue: 25400,
+      data: [
+        {
+          expiryDates: '29-Dec-2026',
+          CE: {
+            strikePrice: 25400,
+            lastPrice: 95,
+            change: 2,
+            openInterest: 500,
+            changeinOpenInterest: 50,
+            totalTradedVolume: 2000,
+          },
+        },
+      ],
+    },
+  };
+
+  const parsed = parseNseOptionChainJson('NIFTY', altPayload);
+  assert.ok(parsed);
+  assert.equal(parsed.rows.length, 1);
+  assert.equal(parsed.rows[0].strike, 25400);
+  assert.equal(parsed.rows[0].expiry, '2026-12-29');
 });

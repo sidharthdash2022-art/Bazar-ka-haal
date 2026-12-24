@@ -96,6 +96,7 @@ export function verifyBridgeAuth(providedHeader: string | undefined): {
 export function parseNseOptionChainJson(
   rawSymbol: unknown,
   payload: unknown,
+  fallbackExpiry?: string,
 ): StoredBridgeOptionChain | null {
   const symUpper = String(rawSymbol ?? '').trim().toUpperCase();
   if (!VALID_SYMBOLS.has(symUpper)) return null;
@@ -107,20 +108,28 @@ export function parseNseOptionChainJson(
     obj.records && typeof obj.records === 'object'
       ? (obj.records as Record<string, unknown>)
       : obj;
-
-  const dataArr = Array.isArray(records.data)
-    ? records.data
-    : Array.isArray(obj.rows)
-      ? obj.rows
+  const filtered =
+    obj.filtered && typeof obj.filtered === 'object'
+      ? (obj.filtered as Record<string, unknown>)
       : null;
+
+  const dataArr =
+    Array.isArray(records.data) && records.data.length > 0
+      ? records.data
+      : filtered && Array.isArray(filtered.data) && filtered.data.length > 0
+        ? filtered.data
+        : Array.isArray(obj.rows) && obj.rows.length > 0
+          ? obj.rows
+          : null;
   if (!dataArr || dataArr.length === 0) return null;
 
-  const rawSpot = toNum(records.underlyingValue ?? obj.spot, 0);
+  const rawSpot = toNum(records.underlyingValue ?? obj.underlyingValue ?? obj.spot, 0);
   const spot = rawSpot > 0 ? rawSpot : null;
-  const tsRaw = String(records.timestamp ?? '');
+  const tsRaw = String(records.timestamp ?? obj.timestamp ?? '');
   const tradeDate =
     normalizeIsoDate(tsRaw.split(' ')[0]) || new Date().toISOString().slice(0, 10);
   const lotSize = toNum(obj.lotSize, LOT_SIZE_DEFAULTS[symbol]);
+  const normalizedFallbackExpiry = fallbackExpiry ? normalizeIsoDate(fallbackExpiry) : '';
 
   const rows: RawFoOptionRow[] = [];
   const expirySet = new Set<string>();
@@ -132,7 +141,7 @@ export function parseNseOptionChainJson(
     // Case A: Already normalized RawFoOptionRow-like object
     if (rec.optionType === 'CE' || rec.optionType === 'PE') {
       const strike = toNum(rec.strike, 0);
-      const expiry = normalizeIsoDate(rec.expiry);
+      const expiry = normalizeIsoDate(rec.expiry) || normalizedFallbackExpiry;
       if (strike <= 0 || !expiry) continue;
       expirySet.add(expiry);
       const ltp = toNum(rec.ltp, 0);
@@ -159,14 +168,25 @@ export function parseNseOptionChainJson(
     }
 
     // Case B: Raw NSE option-chain-indices / option-chain-v3 record entry
-    const strike = toNum(rec.strikePrice, 0);
-    const expiry = normalizeIsoDate(rec.expiryDate);
+    const ceObj = rec.CE && typeof rec.CE === 'object' ? (rec.CE as Record<string, unknown>) : null;
+    const peObj = rec.PE && typeof rec.PE === 'object' ? (rec.PE as Record<string, unknown>) : null;
+    const strike = toNum(
+      rec.strikePrice ?? ceObj?.strikePrice ?? peObj?.strikePrice,
+      0,
+    );
+    const expiry =
+      normalizeIsoDate(
+        rec.expiryDate ??
+          (typeof rec.expiryDates === 'string' ? rec.expiryDates : undefined) ??
+          ceObj?.expiryDate ??
+          peObj?.expiryDate ??
+          normalizedFallbackExpiry,
+      ) || normalizedFallbackExpiry;
     if (strike <= 0 || !expiry) continue;
 
     for (const side of ['CE', 'PE'] as const) {
-      const leg = rec[side];
-      if (!leg || typeof leg !== 'object') continue;
-      const l = leg as Record<string, unknown>;
+      const l = side === 'CE' ? ceObj : peObj;
+      if (!l) continue;
       const ltp = toNum(l.lastPrice, 0);
       const chg = toNum(l.change, 0);
       const und = toNum(l.underlyingValue, spot ?? 0);
