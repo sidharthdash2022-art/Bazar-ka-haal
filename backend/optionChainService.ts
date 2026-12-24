@@ -24,6 +24,7 @@ import {
 } from './bridgeService.ts';
 import {
   fetchLiveNseOptionChain,
+  getLiveNseFetcherStatus,
   loadCachedLiveNseOptionChain,
   markActiveOptionSymbol,
 } from './nseLiveOptionChainFetcher.ts';
@@ -799,14 +800,16 @@ export async function getOptionChainResponse(
   shiftMemory.set(shiftKey, shift.updated);
 
   const istTime = buildIstTimeLabel(nowIso);
+  const liveStatus = getLiveNseFetcherStatus();
+  const fallbackReason = liveStatus.lastError ? ` · Direct NSE: ${liveStatus.lastError}` : '';
 
   const shiftBanner = shift.sShifted
     ? `SFB ${prevMem!.supportLevel} → ${aoc.verdict.supportLevel} @${istTime} IST`
     : shift.rShifted
       ? `RFT ${prevMem!.resistanceLevel} → ${aoc.verdict.resistanceLevel} @${istTime} IST`
       : aoc.verdict.supportState !== 'STRONG'
-        ? `S ${aoc.verdict.supportLevel ?? '—'} ${aoc.verdict.supportState} · R ${aoc.verdict.resistanceLevel ?? '—'} ${aoc.verdict.resistanceState} @${istTime}`
-        : `S ${aoc.verdict.supportLevel ?? '—'} ↔ R ${aoc.verdict.resistanceLevel ?? '—'} Stable @${istTime}`;
+        ? `S ${aoc.verdict.supportLevel ?? '—'} ${aoc.verdict.supportState} · R ${aoc.verdict.resistanceLevel ?? '—'} ${aoc.verdict.resistanceState} @${istTime}${fallbackReason}`
+        : `S ${aoc.verdict.supportLevel ?? '—'} ↔ R ${aoc.verdict.resistanceLevel ?? '—'} Stable @${istTime}${fallbackReason}`;
 
   const liveMonitor: LiveMonitorState = {
     feedMode: liveSpot ? 'LIVE_SPOT_WITH_BHAVCOPY' : 'EOD_BHAVCOPY',
@@ -825,7 +828,7 @@ export async function getOptionChainResponse(
     meta: {
       ...fo.meta,
       recordCount: selectedRows.length,
-      note: `${activeSym} · Expiry ${selectedExpiry ?? '—'} · ${aoc.strikes.length} strikes · ${liveSpot ? 'Live Spot + Bhavcopy' : 'Bhavcopy EOD'}`,
+      note: `${activeSym} · Expiry ${selectedExpiry ?? '—'} · ${aoc.strikes.length} strikes · ${liveSpot ? 'Live Spot + Bhavcopy' : 'Bhavcopy EOD'}${fallbackReason}`,
     },
     availableSymbols,
     selectedSymbol: activeSym,

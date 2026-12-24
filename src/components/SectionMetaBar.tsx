@@ -64,7 +64,7 @@ export function SectionMetaBar({
           )}
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
           {actions}
           <button
             type="button"
@@ -88,10 +88,10 @@ export function SectionMetaBar({
               href={safeUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 text-[#14B8A6] hover:text-[#2DD4BF] transition-colors"
+              className="inline-flex items-center gap-1 text-[#14B8A6] hover:text-[#2DD4BF] transition-colors max-w-full min-w-0"
               title={safeUrl}
             >
-              <span>{getEndpointLabel(safeUrl)}</span>
+              <span className="break-all">{getEndpointLabel(safeUrl)}</span>
               <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
             </a>
           )}

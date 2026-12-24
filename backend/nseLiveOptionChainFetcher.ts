@@ -1,10 +1,17 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
 import type { IndexOptionSymbol } from '../src/types/intel.ts';
 import {
   parseNseOptionChainJson,
   type StoredBridgeOptionChain,
 } from './bridgeService.ts';
 import { readDiskCache, writeDiskCache } from './diskCache.ts';
-import { EXCEL_CORE_INDICES } from './optionChainLogic.ts';
+import { EXCEL_CORE_INDICES, INDEX_OPTION_ORDER } from './optionChainLogic.ts';
+
+const execFileAsync = promisify(execFile);
 
 const NSE_HOME_URL = 'https://www.nseindia.com/';
 const NSE_OC_PAGE_URL = 'https://www.nseindia.com/option-chain';
@@ -15,16 +22,22 @@ const NSE_OC_V3_BASE = 'https://www.nseindia.com/api/option-chain-v3?type=Indice
 const BROWSER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-const COOKIE_TTL_MS = 15 * 60 * 1000;
+const COOKIE_TTL_MS = 12 * 60 * 1000;
 const SYMBOL_CACHE_TTL_MS = 45 * 1000;
-const BLOCK_COOLDOWN_MS = 5 * 60 * 1000;
+const BLOCK_COOLDOWN_MS = 3 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 12_000;
-const SCHEDULER_SPACING_MS = 1_200;
+const SCHEDULER_SPACING_MS = 1_500;
+const CURL_COOKIE_JAR_PATH = path.join(os.tmpdir(), 'quantaxial_nse_cookies.txt');
+
+const ALLOWED_SYMBOLS = new Set<string>(INDEX_OPTION_ORDER);
 
 const cookieJar = new Map<string, string>();
 let cookieWarmedAt = 0;
+let curlCookieWarmedAt = 0;
+let curlUnavailable = false;
 let blockedUntil = 0;
 let lastBlockStatus = 0;
+let lastAttemptError: string | null = null;
 let warmingPromise: Promise<boolean> | null = null;
 let schedulerStarted = false;
 let schedulerTickRunning = false;
@@ -70,17 +83,52 @@ export function formatCookieHeader(jar: Map<string, string>): string {
     .join('; ');
 }
 
-function buildBrowserHeaders(extra?: Record<string, string>): Record<string, string> {
+function buildHtmlHeaders(referer: string): Record<string, string> {
+  const cookieHeader = formatCookieHeader(cookieJar);
+  return {
+    'User-Agent': BROWSER_USER_AGENT,
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+    'Accept-Language': 'en-IN,en-GB;q=0.9,en-US;q=0.8,en;q=0.7',
+    'Accept-Encoding': 'gzip, deflate, br',
+    Referer: referer,
+    'sec-ch-ua': '"Chromium";v="131", "Not_A Brand";v="24"',
+    'sec-ch-ua-mobile': '?0',
+    'sec-ch-ua-platform': '"Windows"',
+    'Sec-Fetch-Dest': 'document',
+    'Sec-Fetch-Mode': 'navigate',
+    'Sec-Fetch-Site': referer === NSE_HOME_URL ? 'none' : 'same-origin',
+    'Upgrade-Insecure-Requests': '1',
+    Connection: 'keep-alive',
+    ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+  };
+}
+
+function buildApiHeaders(extra?: Record<string, string>): Record<string, string> {
   const cookieHeader = formatCookieHeader(cookieJar);
   return {
     'User-Agent': BROWSER_USER_AGENT,
     Accept: 'application/json, text/plain, */*',
     'Accept-Language': 'en-IN,en-GB;q=0.9,en-US;q=0.8,en;q=0.7',
+    'Accept-Encoding': 'gzip, deflate, br',
     Referer: NSE_OC_PAGE_URL,
+    'sec-ch-ua': '"Chromium";v="131", "Not_A Brand";v="24"',
+    'sec-ch-ua-mobile': '?0',
+    'sec-ch-ua-platform': '"Windows"',
+    'Sec-Fetch-Dest': 'empty',
+    'Sec-Fetch-Mode': 'cors',
+    'Sec-Fetch-Site': 'same-origin',
+    'X-Requested-With': 'XMLHttpRequest',
     Connection: 'keep-alive',
     ...(cookieHeader ? { Cookie: cookieHeader } : {}),
     ...extra,
   };
+}
+
+function recordBlock(status: number, reason: string): void {
+  blockedUntil = Date.now() + BLOCK_COOLDOWN_MS;
+  lastBlockStatus = status;
+  lastAttemptError = reason;
+  console.warn(`[LiveNSE] Backing off 3m: ${reason}`);
 }
 
 async function warmNseCookies(force = false): Promise<boolean> {
@@ -92,10 +140,7 @@ async function warmNseCookies(force = false): Promise<boolean> {
   warmingPromise = (async () => {
     try {
       const homeRes = await fetch(NSE_HOME_URL, {
-        headers: buildBrowserHeaders({
-          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          Referer: NSE_HOME_URL,
-        }),
+        headers: buildHtmlHeaders(NSE_HOME_URL),
         redirect: 'follow',
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
@@ -103,28 +148,22 @@ async function warmNseCookies(force = false): Promise<boolean> {
       void homeRes.body?.cancel();
 
       const ocRes = await fetch(NSE_OC_PAGE_URL, {
-        headers: buildBrowserHeaders({
-          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          Referer: NSE_HOME_URL,
-        }),
+        headers: buildHtmlHeaders(NSE_HOME_URL),
         redirect: 'follow',
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
       mergeCookieJars(cookieJar, parseSetCookieHeaders(ocRes.headers));
       void ocRes.body?.cancel();
 
-      if (ocRes.status === 403 && cookieJar.size === 0) {
-        blockedUntil = Date.now() + BLOCK_COOLDOWN_MS;
-        lastBlockStatus = 403;
-        return false;
-      }
-
       if (cookieJar.size > 0) {
         cookieWarmedAt = Date.now();
         return true;
       }
+      lastAttemptError = `Warm-up HTTP ${ocRes.status} (no cookies)`;
+      lastBlockStatus = ocRes.status;
       return false;
-    } catch {
+    } catch (err) {
+      lastAttemptError = err instanceof Error ? err.message : 'Cookie warm-up failed';
       return false;
     } finally {
       warmingPromise = null;
@@ -138,40 +177,170 @@ async function fetchJsonWithCookies(url: string): Promise<{
   ok: boolean;
   status: number;
   json: unknown;
+  note?: string;
 }> {
   try {
     const res = await fetch(url, {
-      headers: buildBrowserHeaders(),
+      headers: buildApiHeaders(),
       redirect: 'follow',
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
     mergeCookieJars(cookieJar, parseSetCookieHeaders(res.headers));
     if (!res.ok) {
       void res.body?.cancel();
-      return { ok: false, status: res.status, json: null };
+      return { ok: false, status: res.status, json: null, note: `HTTP ${res.status}` };
     }
     const text = await res.text();
     if (!text || text.trimStart().startsWith('<')) {
-      return { ok: false, status: res.status, json: null };
+      return { ok: false, status: res.status, json: null, note: 'HTML challenge instead of JSON' };
     }
     return { ok: true, status: res.status, json: JSON.parse(text) as unknown };
-  } catch {
-    return { ok: false, status: 0, json: null };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      json: null,
+      note: err instanceof Error ? err.message : 'Network error',
+    };
   }
 }
 
-async function fetchV3OptionChain(symbol: IndexOptionSymbol): Promise<StoredBridgeOptionChain | null> {
-  const infoRes = await fetchJsonWithCookies(
+/**
+ * Fallback via system curl (HTTP/2 + OpenSSL TLS fingerprint).
+ * Often succeeds on Android Termux / home PC when Node undici fetch gets HTTP 403.
+ */
+async function curlFetchJson(url: string, forceWarm = false): Promise<{
+  ok: boolean;
+  status: number;
+  json: unknown;
+  note?: string;
+}> {
+  if (curlUnavailable) {
+    return { ok: false, status: 0, json: null, note: 'curl unavailable' };
+  }
+  try {
+    const needWarm =
+      forceWarm ||
+      !fs.existsSync(CURL_COOKIE_JAR_PATH) ||
+      Date.now() - curlCookieWarmedAt > COOKIE_TTL_MS;
+
+    if (needWarm) {
+      await execFileAsync(
+        'curl',
+        [
+          '-sS',
+          '-L',
+          '--compressed',
+          '--max-time',
+          '12',
+          '-A',
+          BROWSER_USER_AGENT,
+          '-H',
+          'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          '-H',
+          'Accept-Language: en-IN,en-GB;q=0.9,en-US;q=0.8,en;q=0.7',
+          '-H',
+          'Sec-Fetch-Dest: document',
+          '-H',
+          'Sec-Fetch-Mode: navigate',
+          '-H',
+          'Sec-Fetch-Site: none',
+          '-c',
+          CURL_COOKIE_JAR_PATH,
+          '-b',
+          CURL_COOKIE_JAR_PATH,
+          '-o',
+          '/dev/null',
+          NSE_OC_PAGE_URL,
+        ],
+        { timeout: REQUEST_TIMEOUT_MS + 2000, maxBuffer: 2 * 1024 * 1024 },
+      );
+      curlCookieWarmedAt = Date.now();
+    }
+
+    const { stdout } = await execFileAsync(
+      'curl',
+      [
+        '-sS',
+        '-L',
+        '--compressed',
+        '--max-time',
+        '12',
+        '-w',
+        '\n__HTTP_CODE__:%{http_code}',
+        '-A',
+        BROWSER_USER_AGENT,
+        '-H',
+        'Accept: application/json, text/plain, */*',
+        '-H',
+        'Accept-Language: en-IN,en-GB;q=0.9,en-US;q=0.8,en;q=0.7',
+        '-H',
+        `Referer: ${NSE_OC_PAGE_URL}`,
+        '-H',
+        'X-Requested-With: XMLHttpRequest',
+        '-H',
+        'Sec-Fetch-Dest: empty',
+        '-H',
+        'Sec-Fetch-Mode: cors',
+        '-H',
+        'Sec-Fetch-Site: same-origin',
+        '-b',
+        CURL_COOKIE_JAR_PATH,
+        '-c',
+        CURL_COOKIE_JAR_PATH,
+        url,
+      ],
+      { timeout: REQUEST_TIMEOUT_MS + 2000, maxBuffer: 12 * 1024 * 1024 },
+    );
+
+    const marker = '\n__HTTP_CODE__:';
+    const idx = stdout.lastIndexOf(marker);
+    const body = idx >= 0 ? stdout.slice(0, idx) : stdout;
+    const status = idx >= 0 ? Number(stdout.slice(idx + marker.length).trim()) || 0 : 0;
+
+    if (status < 200 || status >= 300) {
+      return { ok: false, status, json: null, note: `curl HTTP ${status}` };
+    }
+    const trimmed = body.trimStart();
+    if (!trimmed || trimmed.startsWith('<')) {
+      return { ok: false, status, json: null, note: 'curl got HTML challenge' };
+    }
+    return { ok: true, status, json: JSON.parse(trimmed) as unknown };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT') {
+      curlUnavailable = true;
+      return { ok: false, status: 0, json: null, note: 'curl not installed' };
+    }
+    return {
+      ok: false,
+      status: 0,
+      json: null,
+      note: err instanceof Error ? `curl error: ${err.message}` : 'curl failed',
+    };
+  }
+}
+
+async function fetchV3OptionChain(
+  symbol: IndexOptionSymbol,
+  useCurl: boolean,
+): Promise<{ data: StoredBridgeOptionChain | null; status: number; note?: string }> {
+  const fetcher = useCurl ? curlFetchJson : fetchJsonWithCookies;
+  const infoRes = await fetcher(
     `${NSE_OC_CONTRACT_INFO_BASE}${encodeURIComponent(symbol)}`,
   );
-  if (!infoRes.ok || !infoRes.json || typeof infoRes.json !== 'object') return null;
+  if (!infoRes.ok || !infoRes.json || typeof infoRes.json !== 'object') {
+    return { data: null, status: infoRes.status, note: infoRes.note };
+  }
 
   const infoObj = infoRes.json as { expiryDates?: unknown };
   const rawExpiries = Array.isArray(infoObj.expiryDates)
     ? infoObj.expiryDates.map((x) => String(x)).filter(Boolean)
     : [];
   const targetExpiries = rawExpiries.slice(0, 2);
-  if (targetExpiries.length === 0) return null;
+  if (targetExpiries.length === 0) {
+    return { data: null, status: infoRes.status, note: 'No expiryDates in contract-info' };
+  }
 
   let mergedRows: StoredBridgeOptionChain['rows'] = [];
   let spot: number | null = null;
@@ -180,7 +349,7 @@ async function fetchV3OptionChain(symbol: IndexOptionSymbol): Promise<StoredBrid
 
   for (const exp of targetExpiries) {
     const v3Url = `${NSE_OC_V3_BASE}${encodeURIComponent(symbol)}&expiry=${encodeURIComponent(exp)}`;
-    const v3Res = await fetchJsonWithCookies(v3Url);
+    const v3Res = await fetcher(v3Url);
     if (!v3Res.ok || !v3Res.json) continue;
     const parsed = parseNseOptionChainJson(symbol, v3Res.json);
     if (!parsed) continue;
@@ -190,21 +359,28 @@ async function fetchV3OptionChain(symbol: IndexOptionSymbol): Promise<StoredBrid
     for (const e of parsed.expiries) expirySet.add(e);
   }
 
-  if (mergedRows.length === 0) return null;
+  if (mergedRows.length === 0) {
+    return { data: null, status: 200, note: 'Empty v3 rows' };
+  }
 
   return {
-    symbol,
-    tradeDate,
-    receivedAt: new Date().toISOString(),
-    spot,
-    futures: null,
-    rows: mergedRows,
-    expiries: Array.from(expirySet).sort(),
+    data: {
+      symbol,
+      tradeDate,
+      receivedAt: new Date().toISOString(),
+      spot,
+      futures: null,
+      rows: mergedRows,
+      expiries: Array.from(expirySet).sort(),
+    },
+    status: 200,
   };
 }
 
 export function markActiveOptionSymbol(symbol: IndexOptionSymbol): void {
-  activeSymbol = symbol;
+  if (ALLOWED_SYMBOLS.has(symbol)) {
+    activeSymbol = symbol;
+  }
 }
 
 export function loadCachedLiveNseOptionChain(
@@ -225,6 +401,7 @@ export function getLiveNseFetcherStatus(): {
   blocked: boolean;
   blockedUntil: string | null;
   lastBlockStatus: number;
+  lastError: string | null;
   cookieCount: number;
   cachedSymbols: string[];
 } {
@@ -232,6 +409,7 @@ export function getLiveNseFetcherStatus(): {
     blocked: Date.now() < blockedUntil,
     blockedUntil: Date.now() < blockedUntil ? new Date(blockedUntil).toISOString() : null,
     lastBlockStatus,
+    lastError: lastAttemptError,
     cookieCount: cookieJar.size,
     cachedSymbols: Array.from(memoryCache.keys()).sort(),
   };
@@ -239,13 +417,17 @@ export function getLiveNseFetcherStatus(): {
 
 /**
  * Fetches live official NSE Option Chain JSON directly from www.nseindia.com.
- * Works cleanly on residential / Indian mobile IPs (e.g. Android Termux / local PC).
- * Politely backs off for 5 minutes if blocked (HTTP 403) in cloud containers.
+ * Strategy:
+ * 1) Node.js fetch with browser Client-Hint + Sec-Fetch cookies (legacy + v3)
+ * 2) System curl fallback (OpenSSL / HTTP/2 TLS fingerprint) if Node fetch gets 401/403
+ * Persists last valid snapshot to `.cache/live_oc_<SYMBOL>.json`.
  */
 export async function fetchLiveNseOptionChain(
   symbol: IndexOptionSymbol,
   force = false,
 ): Promise<StoredBridgeOptionChain | null> {
+  if (!ALLOWED_SYMBOLS.has(symbol)) return null;
+
   const existing = memoryCache.get(symbol);
   if (!force && existing && Date.now() - existing.fetchedAtMs < SYMBOL_CACHE_TTL_MS) {
     return existing.data;
@@ -260,42 +442,65 @@ export async function fetchLiveNseOptionChain(
 
   const task = (async (): Promise<StoredBridgeOptionChain | null> => {
     try {
-      const warmed = await warmNseCookies(false);
-      if (!warmed && Date.now() < blockedUntil) {
-        return null;
-      }
+      const legacyUrl = `${NSE_OC_API_BASE}${encodeURIComponent(symbol)}`;
 
-      const url = `${NSE_OC_API_BASE}${encodeURIComponent(symbol)}`;
-      let res = await fetchJsonWithCookies(url);
+      // Attempt 1: Native Node fetch (legacy -> rewarm -> v3)
+      await warmNseCookies(false);
+      let res = await fetchJsonWithCookies(legacyUrl);
 
-      // On 401/403, refresh cookies once and retry politely
       if (!res.ok && (res.status === 401 || res.status === 403)) {
         cookieJar.clear();
         const rewarmed = await warmNseCookies(true);
         if (rewarmed) {
-          res = await fetchJsonWithCookies(url);
+          res = await fetchJsonWithCookies(legacyUrl);
         }
       }
 
       let parsed: StoredBridgeOptionChain | null =
         res.ok && res.json ? parseNseOptionChainJson(symbol, res.json) : null;
+      let lastNote = res.note ?? (res.ok ? 'Empty NSE JSON payload' : `HTTP ${res.status}`);
+      let lastStatus = res.status;
 
-      // Fallback to option-chain-v3 if legacy endpoint changed/empty
-      if (!parsed && res.status !== 403 && Date.now() >= blockedUntil) {
-        parsed = await fetchV3OptionChain(symbol);
+      if (!parsed) {
+        const v3Attempt = await fetchV3OptionChain(symbol, false);
+        parsed = v3Attempt.data;
+        if (!parsed) {
+          lastNote = v3Attempt.note ?? lastNote;
+          lastStatus = v3Attempt.status || lastStatus;
+        }
+      }
+
+      // Attempt 2: curl fallback (great on Termux when Node undici TLS gets 403)
+      if (!parsed && !curlUnavailable) {
+        const curlLegacy = await curlFetchJson(legacyUrl, false);
+        if (curlLegacy.ok && curlLegacy.json) {
+          parsed = parseNseOptionChainJson(symbol, curlLegacy.json);
+        }
+        if (!parsed) {
+          const curlV3 = await fetchV3OptionChain(symbol, true);
+          parsed = curlV3.data;
+          if (!parsed) {
+            lastNote = curlV3.note || curlLegacy.note || lastNote;
+            lastStatus = curlV3.status || curlLegacy.status || lastStatus;
+          }
+        }
       }
 
       if (parsed && parsed.rows.length > 0) {
         blockedUntil = 0;
         lastBlockStatus = 0;
+        lastAttemptError = null;
         memoryCache.set(symbol, { data: parsed, fetchedAtMs: Date.now() });
         writeDiskCache(`live_oc_${symbol}`, parsed);
         return parsed;
       }
 
-      if (res.status === 403 || res.status === 429) {
-        blockedUntil = Date.now() + BLOCK_COOLDOWN_MS;
-        lastBlockStatus = res.status;
+      lastAttemptError = lastNote;
+      lastBlockStatus = lastStatus;
+      if (lastStatus === 403 || lastStatus === 429 || lastStatus === 401) {
+        recordBlock(lastStatus, `NSE live ${lastNote}`);
+      } else {
+        console.warn(`[LiveNSE] ${symbol} fetch fell back: ${lastNote}`);
       }
       return null;
     } finally {
@@ -315,7 +520,6 @@ async function runSchedulerCycle(): Promise<void> {
   if (schedulerTickRunning || Date.now() < blockedUntil) return;
   schedulerTickRunning = true;
   try {
-    // Always fetch active symbol first so the user's open chart is freshest
     const ordered: IndexOptionSymbol[] = [
       activeSymbol,
       ...EXCEL_CORE_INDICES.map((x) => x.symbol).filter((s) => s !== activeSymbol),
@@ -331,17 +535,11 @@ async function runSchedulerCycle(): Promise<void> {
   }
 }
 
-/**
- * Starts the polite background 60s direct NSE Option Chain updater.
- * On cloud containers that return 403, it immediately backs off for 5 minutes
- * and stays silent. On Termux / local PC it streams fresh live OI every minute.
- */
 export function startLiveOptionChainScheduler(intervalSec = 60): void {
   if (schedulerStarted) return;
   schedulerStarted = true;
   const intervalMs = Math.max(30, intervalSec) * 1000;
 
-  // Kick off shortly after startup without blocking server listen
   const startupTimer = setTimeout(() => {
     void runSchedulerCycle().catch(() => {});
   }, 4_000);
